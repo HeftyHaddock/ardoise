@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#1e2836"/>
+  <rect x="64" y="96" width="384" height="272" rx="28" fill="#f7f4ec" stroke="#d8cfc0" stroke-width="8"/>
+  <!-- Subtle math grid -->
+  <g stroke="#dce4ee" stroke-width="3">
+    <line x1="128" y1="100" x2="128" y2="364"/>
+    <line x1="192" y1="100" x2="192" y2="364"/>
+    <line x1="256" y1="100" x2="256" y2="364"/>
+    <line x1="320" y1="100" x2="320" y2="364"/>
+    <line x1="384" y1="100" x2="384" y2="364"/>
+    <line x1="68" y1="164" x2="444" y2="164"/>
+    <line x1="68" y1="228" x2="444" y2="228"/>
+    <line x1="68" y1="292" x2="444" y2="292"/>
+  </g>
+  <!-- Right triangle + right-angle mark -->
+  <polygon points="128,316 320,316 128,164" fill="#c95b3c" fill-opacity="0.16" stroke="#c95b3c" stroke-width="12" stroke-linejoin="round"/>
+  <polyline points="128,284 160,284 160,316" fill="none" stroke="#c95b3c" stroke-width="8"/>
+  <!-- Curve / chalk accent -->
+  <path d="M 272 228 Q 332 132 396 196" fill="none" stroke="#1d6396" stroke-width="12" stroke-linecap="round"/>
+  <!-- Tray -->
+  <rect x="148" y="396" width="216" height="22" rx="11" fill="#c95b3c"/>
+</svg>
