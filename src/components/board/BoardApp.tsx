@@ -39,8 +39,10 @@ import {
 } from "lucide-react";
 import { CalibrateOverlay } from "@/components/board/CalibrateOverlay";
 import { LibraryModal } from "@/components/board/LibraryModal";
+import { PdfImportModal } from "@/components/board/PdfImportModal";
 import { Stage } from "@/components/board/Stage";
 import { clamp } from "@/lib/board/geometry";
+import { consumeSharedFiles, registerLaunchQueueConsumer } from "@/lib/board/share";
 import { activeStyle, currentPage, useBoard } from "@/lib/board/store";
 import {
   FORMAT_LABEL,
@@ -97,6 +99,23 @@ export function BoardApp() {
   useEffect(() => {
     void useBoard.getState().load();
   }, []);
+
+  useEffect(() => {
+    if (!ready) return;
+    const checkShared = async () => {
+      const files = await consumeSharedFiles();
+      if (files.length) void useBoard.getState().importFiles(files);
+    };
+    void checkShared();
+    registerLaunchQueueConsumer((files) => {
+      void useBoard.getState().importFiles(files);
+    });
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void checkShared();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [ready]);
 
   if (!ready) {
     return (
@@ -279,6 +298,7 @@ export function BoardApp() {
 
       {calibrateOpen && <CalibrateOverlay />}
       <LibraryModal />
+      <PdfImportModal />
     </div>
   );
 }

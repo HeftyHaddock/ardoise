@@ -61,6 +61,12 @@ import {
 
 export type SquareTracePart = "base" | "side" | "right-angle";
 
+export type PendingPdf = {
+  name: string;
+  data: ArrayBuffer;
+  total: number;
+};
+
 type BoardState = {
   ready: boolean;
   pages: Page[];
@@ -87,6 +93,7 @@ type BoardState = {
   future: Page[][];
   notice: string | null;
   busy: string | null;
+  pendingPdf: PendingPdf | null;
   calibrateOpen: boolean;
   calibration: Calibration | null;
   fresh: boolean;
@@ -163,6 +170,8 @@ type BoardState = {
   bringForward: () => void;
 
   importFiles: (files: File[], pdfRange?: { from?: number; to?: number }) => Promise<void>;
+  cancelPendingPdf: () => void;
+  confirmPendingPdf: (pageNumbers: number[]) => Promise<void>;
   exportSession: () => void;
   importSession: (file: File) => Promise<void>;
   requestExport: () => void;
@@ -290,6 +299,7 @@ export const useBoard = create<BoardState>((set, get) => ({
   future: [],
   notice: null,
   busy: null,
+  pendingPdf: null,
   calibrateOpen: false,
   calibration: null,
   fresh: false,
@@ -1166,6 +1176,94 @@ export const useBoard = create<BoardState>((set, get) => ({
     }
   },
 
+  cancelPendingPdf: () => set({ pendingPdf: null }),
+
+  confirmPendingPdf: async (pageNumbers) => {
+    const pending = get().pendingPdf;
+    if (!pending) return;
+    const picked = [...new Set(pageNumbers)]
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= pending.total)
+      .sort((a, b) => a - b);
+    if (!picked.length) {
+      get().showNotice("Sélectionnez au moins une page.");
+      return;
+    }
+    set({ pendingPdf: null, busy: `Import de ${picked.length} page${picked.length > 1 ? "s" : ""}…` });
+    try {
+      const page = active(get());
+      if (!page) return;
+      const { rasterizePdfPages } = await import("./pdf.ts");
+      const raster = await rasterizePdfPages(pending.data, picked);
+      const baseName = pending.name.replace(/\.pdf$/i, "");
+      const batch = raster.pages.map((shot) => {
+        const asset: ImageAsset = {
+          id: uid(),
+          name: baseName,
+          src: shot.src,
+          natW: shot.w,
+          natH: shot.h,
+        };
+        const orient: Orientation = shot.w > shot.h * 1.1 ? "landscape" : "portrait";
+        const targetSheet = sheetSize(orient);
+        const frame = frameOnSheet(shot.w, shot.h, targetSheet.w, targetSheet.h, 16);
+        const doc: DocItem = {
+          id: uid(),
+          imageId: asset.id,
+          name: raster.total > 1 ? `${asset.name} · p.${shot.pageNum}` : asset.name,
+          x: frame.x,
+          y: frame.y,
+          w: frame.w,
+          h: frame.h,
+          baseW: frame.w,
+          baseH: frame.h,
+          locked: true,
+        };
+        return { name: doc.name, asset, doc, orientation: orient };
+      });
+
+      const images = { ...get().images };
+      for (const item of batch) images[item.asset.id] = item.asset;
+
+      let pages = get().pages.slice();
+      let activeId = get().activeId;
+      const created = batch.map((item) => {
+        const p = blankPage(item.name.slice(0, 42), item.orientation, "white", "blank");
+        p.docs = [item.doc];
+        return p;
+      });
+      const index = pages.findIndex((p) => p.id === page.id);
+      const empty = page.docs.length === 0 && page.inks.length === 0 && page.widgets.length === 0;
+      if (empty && created[0]) {
+        created[0].id = page.id;
+        pages = pages.map((p) => (p.id === page.id ? created[0]! : p));
+        pages.splice(index + 1, 0, ...created.slice(1));
+        activeId = page.id;
+      } else {
+        pages.splice(index + 1, 0, ...created);
+        activeId = created[0]?.id ?? activeId;
+      }
+
+      set({
+        images,
+        pages,
+        activeId,
+        past: [...get().past, structuredClone(get().pages)].slice(-40),
+        future: [],
+        selection: null,
+        tool: "pen",
+      });
+      get().fit();
+      get().showNotice(
+        `${created.length} page${created.length > 1 ? "s" : ""} PDF insérée${created.length > 1 ? "s" : ""} (verrouillée en fond).`,
+      );
+      scheduleSave();
+    } catch {
+      get().showNotice("Impossible d’importer les pages sélectionnées.");
+    } finally {
+      set({ busy: null });
+    }
+  },
+
   importFiles: async (files, pdfRange) => {
     const list = files.filter(Boolean);
     if (!list.length) return;
@@ -1176,6 +1274,7 @@ export const useBoard = create<BoardState>((set, get) => ({
       const sheet = sheetSize(page.orientation);
       const additions: { doc: DocItem; asset: ImageAsset }[] = [];
       const pdfPages: { name: string; asset: ImageAsset; doc: DocItem; orientation: Orientation }[][] = [];
+      let pendingMultiPdf: PendingPdf | null = null;
       let pdfNote = "";
 
       for (const file of list) {
@@ -1184,9 +1283,15 @@ export const useBoard = create<BoardState>((set, get) => ({
           return;
         }
         if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
-          const { rasterizePdf } = await import("./pdf.ts");
+          const { getPdfPageCount, rasterizePdf } = await import("./pdf.ts");
           const buf = await file.arrayBuffer();
-          const raster = await rasterizePdf(buf, pdfRange);
+          const total = await getPdfPageCount(buf);
+          // Multi-page PDF without explicit range -> open visual page picker so teacher picks exact pages!
+          if (!pdfRange && total > 1 && !pendingMultiPdf) {
+            pendingMultiPdf = { name: file.name, data: buf, total };
+            continue;
+          }
+          const raster = await rasterizePdf(buf, pdfRange ?? { from: 1, to: 1 });
           if (raster.total > raster.pages.length) {
             pdfNote = `${raster.pages.length} pages importées sur ${raster.total}.`;
           }
@@ -1248,52 +1353,58 @@ export const useBoard = create<BoardState>((set, get) => ({
         additions.push({ doc, asset });
       }
 
-      const images = { ...get().images };
-      for (const item of additions) images[item.asset.id] = item.asset;
-      for (const batch of pdfPages) for (const item of batch) images[item.asset.id] = item.asset;
+      if (additions.length || pdfPages.length) {
+        const images = { ...get().images };
+        for (const item of additions) images[item.asset.id] = item.asset;
+        for (const batch of pdfPages) for (const item of batch) images[item.asset.id] = item.asset;
 
-      let pages = get().pages.slice();
-      let activeId = get().activeId;
-      if (additions.length) {
-        pages = pages.map((p) =>
-          p.id === page.id ? { ...p, docs: [...p.docs, ...additions.map((item) => item.doc)] } : p,
-        );
-      }
-      if (pdfPages.length) {
-        const created = pdfPages.flat().map((item) => {
-          const p = blankPage(item.name.slice(0, 42), item.orientation, "white", "blank");
-          p.docs = [item.doc];
-          return p;
-        });
-        const index = pages.findIndex((p) => p.id === page.id);
-        const empty =
-          page.docs.length === 0 && page.inks.length === 0 && page.widgets.length === 0 && additions.length === 0;
-        if (empty && created[0]) {
-          created[0].id = page.id;
-          pages = pages.map((p) => (p.id === page.id ? created[0]! : p));
-          pages.splice(index + 1, 0, ...created.slice(1));
-          activeId = page.id;
-        } else {
-          pages.splice(index + 1, 0, ...created);
-          activeId = created[0]?.id ?? activeId;
+        let pages = get().pages.slice();
+        let activeId = get().activeId;
+        if (additions.length) {
+          pages = pages.map((p) =>
+            p.id === page.id ? { ...p, docs: [...p.docs, ...additions.map((item) => item.doc)] } : p,
+          );
         }
+        if (pdfPages.length) {
+          const created = pdfPages.flat().map((item) => {
+            const p = blankPage(item.name.slice(0, 42), item.orientation, "white", "blank");
+            p.docs = [item.doc];
+            return p;
+          });
+          const index = pages.findIndex((p) => p.id === page.id);
+          const empty =
+            page.docs.length === 0 && page.inks.length === 0 && page.widgets.length === 0 && additions.length === 0;
+          if (empty && created[0]) {
+            created[0].id = page.id;
+            pages = pages.map((p) => (p.id === page.id ? created[0]! : p));
+            pages.splice(index + 1, 0, ...created.slice(1));
+            activeId = page.id;
+          } else {
+            pages.splice(index + 1, 0, ...created);
+            activeId = created[0]?.id ?? activeId;
+          }
+        }
+        set({
+          images,
+          pages,
+          activeId,
+          past: [...get().past, structuredClone(get().pages)].slice(-40),
+          future: [],
+          selection: additions[0] ? { kind: "doc", id: additions[0].doc.id } : null,
+          tool: pdfPages.length ? "pen" : "select",
+        });
+        if (pdfPages.length) {
+          get().fit();
+          get().showNotice(pdfNote || "PDF verrouillé en fond — vous pouvez écrire directement dessus.");
+        } else if (additions.length) {
+          get().showNotice("Image posée sur la feuille.");
+        }
+        scheduleSave();
       }
-      set({
-        images,
-        pages,
-        activeId,
-        past: [...get().past, structuredClone(get().pages)].slice(-40),
-        future: [],
-        selection: additions[0] ? { kind: "doc", id: additions[0].doc.id } : null,
-        tool: pdfPages.length ? "pen" : "select",
-      });
-      if (pdfPages.length) {
-        get().fit();
-        get().showNotice(pdfNote || "PDF verrouillé en fond — vous pouvez écrire directement dessus.");
-      } else if (additions.length) {
-        get().showNotice("Image posée sur la feuille.");
+
+      if (pendingMultiPdf) {
+        set({ pendingPdf: pendingMultiPdf });
       }
-      scheduleSave();
     } catch {
       get().showNotice("Impossible de lire ce fichier.");
     } finally {
