@@ -147,6 +147,29 @@ export function Stage() {
   const draftRef = useRef<Draft | null>(null);
   draftRef.current = draft;
   const [eraserAt, setEraserAt] = useState<Vec | null>(null);
+  const [cursorHidden, setCursorHidden] = useState(false);
+  const cursorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (tool === "select" || tool === "pan" || tool === "text") {
+      if (cursorTimerRef.current) clearTimeout(cursorTimerRef.current);
+      setCursorHidden(false);
+    }
+  }, [tool]);
+
+  function keepCursorHidden(ms?: number) {
+    if (cursorTimerRef.current) {
+      clearTimeout(cursorTimerRef.current);
+      cursorTimerRef.current = null;
+    }
+    setCursorHidden(true);
+    if (ms !== undefined) {
+      cursorTimerRef.current = setTimeout(() => {
+        cursorTimerRef.current = null;
+        if (!gesturingRef.current) setCursorHidden(false);
+      }, ms);
+    }
+  }
 
   useEffect(() => {
     let alive = true;
@@ -306,6 +329,7 @@ export function Stage() {
       }
 
       if (activeTool === "eraser") {
+        keepCursorHidden();
         const copy = structuredClone(current);
         copy.inks = eraseAt(copy, world, 16 / cameraRef.current.zoom);
         livePageRef.current = copy;
@@ -317,6 +341,7 @@ export function Stage() {
         return;
       }
 
+      keepCursorHidden();
       beginDraw(e.pointerId, world, current, activeTool);
     };
 
@@ -365,15 +390,19 @@ export function Stage() {
 
       const drag = dragRef.current;
       if (!drag || drag.pointerId !== e.pointerId) {
-        if (useBoard.getState().tool === "laser") {
+        const curTool = useBoard.getState().tool;
+        if (curTool === "laser") {
           setLaser(screen);
           pushLaserPoint(screen, false);
           setEraserAt(null);
           return;
         }
+        if (e.pointerType === "pen" && (curTool === "pen" || curTool === "marker" || curTool === "eraser" || curTool === "shape")) {
+          keepCursorHidden(2500);
+        }
         const world = screenToWorld(screen, cameraRef.current);
         updateHover(world);
-        if (useBoard.getState().tool === "eraser") setEraserAt(screen);
+        if (curTool === "eraser") setEraserAt(screen);
         else setEraserAt(null);
         return;
       }
@@ -637,9 +666,13 @@ export function Stage() {
       }
       if (drag.kind === "draw") {
         commitDraw(drag.ink, drag.doc);
+        keepCursorHidden(2500);
         clearLive();
         drawAll();
         return;
+      }
+      if (drag.kind === "erase") {
+        keepCursorHidden(2500);
       }
       if (drag.kind === "compass-arc") {
         const live = livePageRef.current;
@@ -702,6 +735,7 @@ export function Stage() {
 
     return () => {
       if (laserRafRef.current !== null) cancelAnimationFrame(laserRafRef.current);
+      if (cursorTimerRef.current) clearTimeout(cursorTimerRef.current);
       canvas.removeEventListener("pointerdown", onDown);
       canvas.removeEventListener("dblclick", onDoubleClick);
       window.removeEventListener("pointermove", onMove);
@@ -1432,7 +1466,7 @@ export function Stage() {
       <canvas
         ref={liveRef}
         className={`absolute inset-0 h-full w-full touch-none ${
-          tool === "laser"
+          tool === "laser" || cursorHidden
             ? "cursor-none"
             : tool === "pan"
               ? "cursor-grab"

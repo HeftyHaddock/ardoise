@@ -12,6 +12,30 @@ export type RasterizedPdfPage = {
   pageNum: number;
 };
 
+/** Normalized crop rectangle in [0..1] coordinates relative to the PDF page. */
+export type PdfCropRect = {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+};
+
+export function clampCropRect(rect: PdfCropRect, minSize = 0.04): PdfCropRect {
+  const x1 = Math.max(0, Math.min(1, rect.x));
+  const y1 = Math.max(0, Math.min(1, rect.y));
+  const x2 = Math.max(0, Math.min(1, rect.x + rect.w));
+  const y2 = Math.max(0, Math.min(1, rect.y + rect.h));
+  let x = Math.min(x1, x2);
+  let y = Math.min(y1, y2);
+  let w = Math.max(minSize, Math.abs(x2 - x1));
+  let h = Math.max(minSize, Math.abs(y2 - y1));
+  if (x + w > 1) x = Math.max(0, 1 - w);
+  if (y + h > 1) y = Math.max(0, 1 - h);
+  w = Math.min(w, 1 - x);
+  h = Math.min(h, 1 - y);
+  return { x, y, w, h };
+}
+
 async function openPdfDoc(data: ArrayBuffer) {
   const pdfjs = await import("pdfjs-dist");
   const workerUrl = (await import("pdfjs-dist/build/pdf.worker.min.mjs?url")).default as string;
@@ -62,6 +86,84 @@ export async function renderPdfThumbnails(
     await pdf.destroy();
   }
   return total;
+}
+
+export async function renderPdfPagePreview(
+  data: ArrayBuffer,
+  pageNum: number,
+): Promise<PdfThumb> {
+  const pdf = await openPdfDoc(data);
+  try {
+    const safePage = Math.max(1, Math.min(pdf.numPages, pageNum));
+    const page = await pdf.getPage(safePage);
+    const base = page.getViewport({ scale: 1 });
+    const scale = Math.min(1.6, 1100 / base.width);
+    const viewport = page.getViewport({ scale });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.floor(viewport.width));
+    canvas.height = Math.max(1, Math.floor(viewport.height));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas context unavailable");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+    return {
+      pageNum: safePage,
+      src: canvas.toDataURL("image/jpeg", 0.86),
+      w: canvas.width,
+      h: canvas.height,
+    };
+  } finally {
+    await pdf.destroy();
+  }
+}
+
+export async function rasterizePdfCrop(
+  data: ArrayBuffer,
+  pageNum: number,
+  rawCrop: PdfCropRect,
+): Promise<RasterizedPdfPage> {
+  const crop = clampCropRect(rawCrop);
+  const pdf = await openPdfDoc(data);
+  try {
+    const safePage = Math.max(1, Math.min(pdf.numPages, pageNum));
+    const page = await pdf.getPage(safePage);
+    const base = page.getViewport({ scale: 1 });
+    // High-res render so cropped exercises / formulas stay razor sharp when enlarged on the board
+    const scale = Math.min(2.6, 2200 / base.width);
+    const viewport = page.getViewport({ scale });
+    const full = document.createElement("canvas");
+    full.width = Math.max(1, Math.floor(viewport.width));
+    full.height = Math.max(1, Math.floor(viewport.height));
+    const fullCtx = full.getContext("2d");
+    if (!fullCtx) throw new Error("Canvas context unavailable");
+    fullCtx.fillStyle = "#ffffff";
+    fullCtx.fillRect(0, 0, full.width, full.height);
+    await page.render({ canvasContext: fullCtx, viewport, canvas: full }).promise;
+
+    const sx = Math.max(0, Math.floor(crop.x * full.width));
+    const sy = Math.max(0, Math.floor(crop.y * full.height));
+    const sw = Math.max(16, Math.min(full.width - sx, Math.round(crop.w * full.width)));
+    const sh = Math.max(16, Math.min(full.height - sy, Math.round(crop.h * full.height)));
+
+    const out = document.createElement("canvas");
+    out.width = sw;
+    out.height = sh;
+    const outCtx = out.getContext("2d");
+    if (!outCtx) throw new Error("Canvas context unavailable");
+    outCtx.fillStyle = "#ffffff";
+    outCtx.fillRect(0, 0, sw, sh);
+    outCtx.drawImage(full, sx, sy, sw, sh, 0, 0, sw, sh);
+
+    return {
+      src: out.toDataURL("image/png"),
+      w: sw,
+      h: sh,
+      pageNum: safePage,
+    };
+  } finally {
+    await pdf.destroy();
+  }
 }
 
 export async function rasterizePdfPages(

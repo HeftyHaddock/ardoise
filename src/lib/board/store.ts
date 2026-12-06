@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { clampCamera, fitCamera, parentFromWorld, uid } from "./geometry.ts";
+import type { PdfCropRect } from "./pdf.ts";
 import { docAt } from "./hit.ts";
 import {
   defaultInstrument,
@@ -172,6 +173,7 @@ type BoardState = {
   importFiles: (files: File[], pdfRange?: { from?: number; to?: number }) => Promise<void>;
   cancelPendingPdf: () => void;
   confirmPendingPdf: (pageNumbers: number[]) => Promise<void>;
+  insertPdfCrop: (pageNum: number, crop: PdfCropRect, keepOpen?: boolean) => Promise<void>;
   exportSession: () => void;
   importSession: (file: File) => Promise<void>;
   requestExport: () => void;
@@ -1264,6 +1266,73 @@ export const useBoard = create<BoardState>((set, get) => ({
     }
   },
 
+  insertPdfCrop: async (pageNum, crop, keepOpen = false) => {
+    const pending = get().pendingPdf;
+    if (!pending) return;
+    set({ busy: `Découpe de l’extrait (p.${pageNum})…` });
+    try {
+      const page = active(get());
+      if (!page) return;
+      const { rasterizePdfCrop } = await import("./pdf.ts");
+      const shot = await rasterizePdfCrop(pending.data, pageNum, crop);
+      const baseName = pending.name.replace(/\.pdf$/i, "");
+      const asset: ImageAsset = {
+        id: uid(),
+        name: `${baseName} · extrait p.${shot.pageNum}`,
+        src: shot.src,
+        natW: shot.w,
+        natH: shot.h,
+      };
+      const sheet = sheetSize(page.orientation);
+      // Fit nicely inside the current sheet without absurd upscaling of tiny excerpts
+      const maxW = sheet.w - 96;
+      const maxH = sheet.h - 96;
+      const scale = Math.min(maxW / shot.w, maxH / shot.h, 0.85);
+      const w = Math.max(120, Math.round(shot.w * scale));
+      const h = Math.max(60, Math.round(shot.h * scale));
+      // Slight cascade offset if inserting multiple excerpts on the same sheet
+      const offset = (page.docs.length % 5) * 28;
+      const x = Math.max(24, Math.min(sheet.w - w - 24, Math.round((sheet.w - w) / 2) + offset));
+      const y = Math.max(24, Math.min(sheet.h - h - 24, Math.round((sheet.h - h) / 2) + offset));
+
+      const doc: DocItem = {
+        id: uid(),
+        imageId: asset.id,
+        name: asset.name,
+        x,
+        y,
+        w,
+        h,
+        baseW: w,
+        baseH: h,
+        locked: false,
+      };
+
+      const images = { ...get().images, [asset.id]: asset };
+      const pages = get().pages.map((p) => (p.id === page.id ? { ...p, docs: [...p.docs, doc] } : p));
+
+      set({
+        images,
+        pages,
+        pendingPdf: keepOpen ? pending : null,
+        past: [...get().past, structuredClone(get().pages)].slice(-40),
+        future: [],
+        selection: { kind: "doc", id: doc.id },
+        tool: keepOpen ? get().tool : "select",
+      });
+      get().showNotice(
+        keepOpen
+          ? `Extrait (p.${shot.pageNum}) ajouté sur la feuille — vous pouvez en découper un autre.`
+          : `Extrait (p.${shot.pageNum}) posé sur la feuille. Déplacez-le ou passez au Stylo.`,
+      );
+      scheduleSave();
+    } catch {
+      get().showNotice("Impossible de recadrer cet extrait PDF.");
+    } finally {
+      set({ busy: null });
+    }
+  },
+
   importFiles: async (files, pdfRange) => {
     const list = files.filter(Boolean);
     if (!list.length) return;
@@ -1286,8 +1355,8 @@ export const useBoard = create<BoardState>((set, get) => ({
           const { getPdfPageCount, rasterizePdf } = await import("./pdf.ts");
           const buf = await file.arrayBuffer();
           const total = await getPdfPageCount(buf);
-          // Multi-page PDF without explicit range -> open visual page picker so teacher picks exact pages!
-          if (!pdfRange && total > 1 && !pendingMultiPdf) {
+          // Always open visual PDF picker (even for 1-page PDFs) so the teacher can either insert full page(s) OR crop an excerpt!
+          if (!pdfRange && total >= 1 && !pendingMultiPdf) {
             pendingMultiPdf = { name: file.name, data: buf, total };
             continue;
           }
